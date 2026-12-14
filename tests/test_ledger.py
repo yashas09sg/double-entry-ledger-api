@@ -30,31 +30,68 @@ def setup_database():
     app.dependency_overrides.clear()
 
 
+def _auth_headers(client: TestClient, email: str, full_name: str, password: str = "StrongPass123") -> dict:
+    reg_res = client.post(
+        "/auth/register",
+        json={"email": email, "full_name": full_name, "password": password},
+    )
+    assert reg_res.status_code == 201
+    login_res = client.post(
+        "/auth/login",
+        data={"username": email, "password": password},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_single_transfer_deducts_exact_amount():
     client = TestClient(app)
-    acc1 = client.post("/accounts", json={"holder_name": "Arjun", "initial_deposit": 50000}).json()
-    acc2 = client.post("/accounts", json={"holder_name": "Meera", "initial_deposit": 10000}).json()
+    arjun_headers = _auth_headers(client, "arjun@example.com", "Arjun")
+    meera_headers = _auth_headers(client, "meera@example.com", "Meera")
+
+    acc1 = client.post(
+        "/accounts",
+        headers=arjun_headers,
+        json={"holder_name": "Arjun Primary", "initial_deposit": 50000},
+    ).json()
+    acc2 = client.post(
+        "/accounts",
+        headers=meera_headers,
+        json={"holder_name": "Meera Primary", "initial_deposit": 10000},
+    ).json()
 
     res = client.post(
         "/transfers",
-        headers={"Idempotency-Key": "test-exact-01"},
+        headers={**arjun_headers, "Idempotency-Key": "test-exact-01"},
         json={"from_account_id": acc1["id"], "to_account_id": acc2["id"], "amount": 5000},
     )
     assert res.status_code == 201
 
-    updated_acc1 = client.get(f"/accounts/{acc1['id']}").json()
-    updated_acc2 = client.get(f"/accounts/{acc2['id']}").json()
+    updated_acc1 = client.get(f"/accounts/{acc1['id']}", headers=arjun_headers).json()
+    updated_acc2 = client.get(f"/accounts/{acc2['id']}", headers=meera_headers).json()
     assert updated_acc1["balance"] == 45000
     assert updated_acc2["balance"] == 15000
 
 
 def test_idempotent_retry_does_not_double_charge():
     client = TestClient(app)
-    acc1 = client.post("/accounts", json={"holder_name": "Arjun", "initial_deposit": 50000}).json()
-    acc2 = client.post("/accounts", json={"holder_name": "Meera", "initial_deposit": 10000}).json()
+    arjun_headers = _auth_headers(client, "arjun@example.com", "Arjun")
+    meera_headers = _auth_headers(client, "meera@example.com", "Meera")
+
+    acc1 = client.post(
+        "/accounts",
+        headers=arjun_headers,
+        json={"holder_name": "Arjun Primary", "initial_deposit": 50000},
+    ).json()
+    acc2 = client.post(
+        "/accounts",
+        headers=meera_headers,
+        json={"holder_name": "Meera Primary", "initial_deposit": 10000},
+    ).json()
 
     payload = {"from_account_id": acc1["id"], "to_account_id": acc2["id"], "amount": 5000}
-    headers = {"Idempotency-Key": "retry-key-99"}
+    headers = {**arjun_headers, "Idempotency-Key": "retry-key-99"}
 
     first = client.post("/transfers", headers=headers, json=payload)
     second = client.post("/transfers", headers=headers, json=payload)
@@ -62,15 +99,26 @@ def test_idempotent_retry_does_not_double_charge():
     assert first.status_code == 201
     assert second.status_code == 201
     assert first.json()["transaction_id"] == second.json()["transaction_id"]
-    assert client.get(f"/accounts/{acc1['id']}").json()["balance"] == 45000
+    assert client.get(f"/accounts/{acc1['id']}", headers=arjun_headers).json()["balance"] == 45000
 
 
 def test_idempotency_key_payload_mismatch_returns_422():
     client = TestClient(app)
-    acc1 = client.post("/accounts", json={"holder_name": "Arjun", "initial_deposit": 50000}).json()
-    acc2 = client.post("/accounts", json={"holder_name": "Meera", "initial_deposit": 10000}).json()
+    arjun_headers = _auth_headers(client, "arjun@example.com", "Arjun")
+    meera_headers = _auth_headers(client, "meera@example.com", "Meera")
 
-    headers = {"Idempotency-Key": "conflict-key-01"}
+    acc1 = client.post(
+        "/accounts",
+        headers=arjun_headers,
+        json={"holder_name": "Arjun Primary", "initial_deposit": 50000},
+    ).json()
+    acc2 = client.post(
+        "/accounts",
+        headers=meera_headers,
+        json={"holder_name": "Meera Primary", "initial_deposit": 10000},
+    ).json()
+
+    headers = {**arjun_headers, "Idempotency-Key": "conflict-key-01"}
     res1 = client.post(
         "/transfers",
         headers=headers,
@@ -88,14 +136,25 @@ def test_idempotency_key_payload_mismatch_returns_422():
 
 def test_concurrent_transfers_prevent_overdraft_and_reconcile():
     setup_client = TestClient(app)
-    acc1 = setup_client.post("/accounts", json={"holder_name": "Arjun", "initial_deposit": 10000}).json()
-    acc2 = setup_client.post("/accounts", json={"holder_name": "Meera", "initial_deposit": 0}).json()
+    arjun_headers = _auth_headers(setup_client, "arjun@example.com", "Arjun")
+    meera_headers = _auth_headers(setup_client, "meera@example.com", "Meera")
+
+    acc1 = setup_client.post(
+        "/accounts",
+        headers=arjun_headers,
+        json={"holder_name": "Arjun Primary", "initial_deposit": 10000},
+    ).json()
+    acc2 = setup_client.post(
+        "/accounts",
+        headers=meera_headers,
+        json={"holder_name": "Meera Primary", "initial_deposit": 0},
+    ).json()
 
     def send_transfer(idx: int):
         thread_client = TestClient(app)
         return thread_client.post(
             "/transfers",
-            headers={"Idempotency-Key": f"concurrent-key-{idx}"},
+            headers={**arjun_headers, "Idempotency-Key": f"concurrent-key-{idx}"},
             json={"from_account_id": acc1["id"], "to_account_id": acc2["id"], "amount": 4000},
         )
 
@@ -106,7 +165,6 @@ def test_concurrent_transfers_prevent_overdraft_and_reconcile():
     assert status_codes.count(201) == 2
     assert status_codes.count(400) == 3
 
-    # Double-entry reconciliation check across the entire database
     db = TestingSessionLocal()
     try:
         total_account_balance = db.query(func.sum(models.Account.balance)).scalar()
@@ -126,3 +184,36 @@ def test_concurrent_transfers_prevent_overdraft_and_reconcile():
             assert txn_entry_sum == 0
     finally:
         db.close()
+
+
+def test_unauthenticated_access_returns_401():
+    client = TestClient(app)
+    res = client.post("/accounts", json={"holder_name": "Anon", "initial_deposit": 1000})
+    assert res.status_code == 401
+
+
+def test_cross_user_access_and_transfer_return_403():
+    client = TestClient(app)
+    arjun_headers = _auth_headers(client, "arjun@example.com", "Arjun")
+    mallory_headers = _auth_headers(client, "mallory@example.com", "Mallory")
+
+    arjun_acc = client.post(
+        "/accounts",
+        headers=arjun_headers,
+        json={"holder_name": "Arjun Vault", "initial_deposit": 50000},
+    ).json()
+    mallory_acc = client.post(
+        "/accounts",
+        headers=mallory_headers,
+        json={"holder_name": "Mallory Wallet", "initial_deposit": 0},
+    ).json()
+
+    read_res = client.get(f"/accounts/{arjun_acc['id']}", headers=mallory_headers)
+    assert read_res.status_code == 403
+
+    steal_res = client.post(
+        "/transfers",
+        headers={**mallory_headers, "Idempotency-Key": "steal-attempt-01"},
+        json={"from_account_id": arjun_acc["id"], "to_account_id": mallory_acc["id"], "amount": 10000},
+    )
+    assert steal_res.status_code == 403
