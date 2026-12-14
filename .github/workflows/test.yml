@@ -1,0 +1,53 @@
+name: Run Pytest Suite
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password
+          MYSQL_DATABASE: ledger_db
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci_root_password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Create test database in MySQL
+        run: |
+          mysql -h 127.0.0.1 -P 3306 -u root -pci_root_password -e "CREATE DATABASE IF NOT EXISTS ledger_test_db;"
+
+      - name: Run pytest
+        env:
+          DB_USER: root
+          DB_PASSWORD: ci_root_password
+          DB_HOST: 127.0.0.1
+          DB_PORT: "3306"
+          DB_NAME: ledger_db
+        run: python -m pytest -v
