@@ -1,11 +1,11 @@
 import hashlib
 import json
-from fastapi import FastAPI, Depends, Header, HTTPException, status
+from fastapi import FastAPI, Depends, Header, HTTPException, Query, status
+from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.database import engine, Base, get_db
-from app import models, schemas
-
+from app import auth, models, schemas
 
 Base.metadata.create_all(bind=engine)
 
@@ -24,9 +24,50 @@ def _hash_transfer_payload(payload: schemas.TransferCreate) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+@app.post("/auth/register", response_model=schemas.UserResponse, status_code=status.HTTP_201_CREATED)
+def register_user(payload: schemas.UserCreate, db: Session = Depends(get_db)):
+    normalized_email = payload.email.lower().strip()
+    existing_user = db.query(models.User).filter(models.User.email == normalized_email).first()
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+
+    user = models.User(
+        email=normalized_email,
+        full_name=payload.full_name,
+        hashed_password=auth.hash_password(payload.password),
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@app.post("/auth/login", response_model=schemas.TokenResponse)
+def login_user(
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
+):
+    normalized_email = form_data.username.lower().strip()
+    user = db.query(models.User).filter(models.User.email == normalized_email).first()
+    if not user or not auth.verify_password(form_data.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    access_token = auth.create_access_token(user_id=user.id)
+    return schemas.TokenResponse(access_token=access_token)
+
+
 @app.post("/accounts", response_model=schemas.AccountResponse, status_code=status.HTTP_201_CREATED)
-def create_account(payload: schemas.AccountCreate, db: Session = Depends(get_db)):
+def create_account(
+    payload: schemas.AccountCreate,
+    current_user: models.User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
     account = models.Account(
+        user_id=current_user.id,
         holder_name=payload.holder_name,
         currency=payload.currency.upper(),
         balance=payload.initial_deposit,
@@ -52,24 +93,60 @@ def create_account(payload: schemas.AccountCreate, db: Session = Depends(get_db)
 
 
 @app.get("/accounts/{account_id}", response_model=schemas.AccountResponse)
-def get_account(account_id: int, db: Session = Depends(get_db)):
+def get_account(
+    account_id: int,
+    current_user: models.User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
     account = db.query(models.Account).filter(models.Account.id == account_id).first()
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")
+    if account.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to access this account")
     return account
 
 
-@app.get("/accounts/{account_id}/ledger", response_model=list[schemas.LedgerEntryResponse])
-def get_account_ledger(account_id: int, db: Session = Depends(get_db)):
+@app.get("/accounts/{account_id}/ledger", response_model=schemas.PaginatedLedgerResponse)
+def get_account_ledger(
+    account_id: int,
+    limit: int = Query(default=20, ge=1, le=100, description="Max entries per page (1 to 100)"),
+    offset: int = Query(default=0, ge=0, description="Number of entries to skip"),
+    reference_type: str | None = Query(
+        default=None,
+        description="Optional filter by transaction type (INITIAL_DEPOSIT or TRANSFER)",
+    ),
+    current_user: models.User = Depends(auth.get_current_user),
+    db: Session = Depends(get_db),
+):
     account = db.query(models.Account).filter(models.Account.id == account_id).first()
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")
+    if account.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to access this ledger")
 
-    return (
-        db.query(models.LedgerEntry)
-        .filter(models.LedgerEntry.account_id == account_id)
-        .order_by(models.LedgerEntry.id.asc())
+    query = db.query(models.LedgerEntry).filter(models.LedgerEntry.account_id == account_id)
+
+    if reference_type:
+        normalized_ref = reference_type.upper().strip()
+        query = query.join(
+            models.Transaction,
+            models.LedgerEntry.transaction_id == models.Transaction.id,
+        ).filter(models.Transaction.reference_type == normalized_ref)
+
+    total = query.count()
+    entries = (
+        query.order_by(models.LedgerEntry.id.asc())
+        .offset(offset)
+        .limit(limit)
         .all()
+    )
+
+    return schemas.PaginatedLedgerResponse(
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(entries)) < total,
+        items=entries,
     )
 
 
@@ -77,6 +154,7 @@ def get_account_ledger(account_id: int, db: Session = Depends(get_db)):
 def create_transfer(
     payload: schemas.TransferCreate,
     idempotency_key: str = Header(..., min_length=1, max_length=128),
+    current_user: models.User = Depends(auth.get_current_user),
     db: Session = Depends(get_db),
 ):
     if payload.from_account_id == payload.to_account_id:
@@ -118,6 +196,9 @@ def create_transfer(
 
         if not sender or not receiver:
             raise HTTPException(status_code=404, detail="One or both accounts not found")
+
+        if sender.user_id != current_user.id:
+            raise HTTPException(status_code=403, detail="Not authorized to transfer from this account")
 
         if sender.currency != receiver.currency:
             raise HTTPException(status_code=400, detail="Currency mismatch between accounts")
