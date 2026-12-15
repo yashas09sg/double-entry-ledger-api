@@ -62,3 +62,10 @@ class TransferResponse(BaseModel):
     amount: int
     status: str
     created_at: datetime
+
+class PaginatedLedgerResponse(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+    items: list[LedgerEntryResponse]    
