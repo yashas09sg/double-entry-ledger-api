@@ -1,13 +1,13 @@
 import hashlib
 import json
-from fastapi import FastAPI, Depends, Header, HTTPException, status
+from fastapi import FastAPI, Depends, Header, HTTPException, status,Query
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from app.database import engine, Base, get_db
+from app.database import engine, get_db
 from app import auth, models, schemas
 
-Base.metadata.create_all(bind=engine)
+
 
 app = FastAPI(title="Double-Entry Wallet & Ledger API")
 
@@ -106,9 +106,15 @@ def get_account(
     return account
 
 
-@app.get("/accounts/{account_id}/ledger", response_model=list[schemas.LedgerEntryResponse])
+@app.get("/accounts/{account_id}/ledger", response_model=schemas.PaginatedLedgerResponse)
 def get_account_ledger(
     account_id: int,
+    limit: int = Query(default=20, ge=1, le=100, description="Max entries per page (1 to 100)"),
+    offset: int = Query(default=0, ge=0, description="Number of entries to skip"),
+    reference_type: str | None = Query(
+        default=None,
+        description="Optional filter by transaction type (INITIAL_DEPOSIT or TRANSFER)",
+    ),
     current_user: models.User = Depends(auth.get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -118,11 +124,29 @@ def get_account_ledger(
     if account.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized to access this ledger")
 
-    return (
-        db.query(models.LedgerEntry)
-        .filter(models.LedgerEntry.account_id == account_id)
-        .order_by(models.LedgerEntry.id.asc())
+    query = db.query(models.LedgerEntry).filter(models.LedgerEntry.account_id == account_id)
+
+    if reference_type:
+        normalized_ref = reference_type.upper().strip()
+        query = query.join(
+            models.Transaction,
+            models.LedgerEntry.transaction_id == models.Transaction.id,
+        ).filter(models.Transaction.reference_type == normalized_ref)
+
+    total = query.count()
+    entries = (
+        query.order_by(models.LedgerEntry.id.asc())
+        .offset(offset)
+        .limit(limit)
         .all()
+    )
+
+    return schemas.PaginatedLedgerResponse(
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(entries)) < total,
+        items=entries,
     )
 
 
